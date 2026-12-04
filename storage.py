@@ -38,6 +38,10 @@ class Reading:
     hot: int
 
 
+class ReadingChangedError(ValueError):
+    """The selected reading was modified in another window."""
+
+
 class ReadingStore:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -69,20 +73,50 @@ class ReadingStore:
             )
             return entry.lastrowid
 
+    def update(self, original: Reading, day: date, cold: int, hot: int) -> None:
+        iso_day = day.isoformat()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            old_values = (original.day.isoformat(), original.cold, original.hot)
+            current = db.execute(
+                "SELECT day, cold, hot FROM readings WHERE id = ?", (original.id,)
+            ).fetchone()
+            if current != old_values:
+                raise ReadingChangedError("Запись уже изменена или удалена. Журнал будет обновлён.")
+            self._validate(db, iso_day, cold, hot, exclude_id=original.id)
+            db.execute(
+                "UPDATE readings SET day = ?, cold = ?, hot = ? WHERE id = ?",
+                (iso_day, cold, hot, original.id),
+            )
+
+    def delete(self, reading: Reading) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            result = db.execute(
+                "DELETE FROM readings WHERE id = ? AND day = ? AND cold = ? AND hot = ?",
+                (reading.id, reading.day.isoformat(), reading.cold, reading.hot),
+            )
+            if result.rowcount == 0:
+                raise ReadingChangedError("Запись уже изменена или удалена. Журнал будет обновлён.")
+
     @staticmethod
-    def _validate(db: sqlite3.Connection, day: str, cold: int, hot: int) -> None:
+    def _validate(
+        db: sqlite3.Connection, day: str, cold: int, hot: int, exclude_id: int | None = None
+    ) -> None:
         if not (0 <= cold <= MAX_LITERS and 0 <= hot <= MAX_LITERS):
             raise ValueError("Показания выходят за допустимый диапазон.")
-        if db.execute("SELECT 1 FROM readings WHERE day = ?", (day,)).fetchone():
+        same_day = db.execute(
+            "SELECT 1 FROM readings WHERE day = ? AND id IS NOT ?", (day, exclude_id)
+        ).fetchone()
+        if same_day:
             raise ValueError("Показания за эту дату уже есть в журнале.")
 
         previous = db.execute(
-            "SELECT day, cold, hot FROM readings WHERE day < ? ORDER BY day DESC LIMIT 1",
-            (day,),
+            "SELECT day, cold, hot FROM readings WHERE day < ? AND id IS NOT ? ORDER BY day DESC LIMIT 1",
+            (day, exclude_id),
         ).fetchone()
         following = db.execute(
-            "SELECT day, cold, hot FROM readings WHERE day > ? ORDER BY day ASC LIMIT 1",
-            (day,),
+            "SELECT day, cold, hot FROM readings WHERE day > ? AND id IS NOT ? ORDER BY day ASC LIMIT 1",
+            (day, exclude_id),
         ).fetchone()
 
         if previous and (cold < previous[1] or hot < previous[2]):

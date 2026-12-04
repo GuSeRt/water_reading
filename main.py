@@ -3,7 +3,7 @@ import tkinter as tk
 from datetime import date, datetime
 from tkinter import messagebox, ttk
 
-from storage import ReadingStore, database_path, format_volume, parse_volume
+from storage import Reading, ReadingChangedError, ReadingStore, database_path, format_volume, parse_volume
 
 
 DATE_FORMAT = "%d.%m.%Y"
@@ -22,6 +22,8 @@ class WaterMeterApp:
         self.cold = tk.StringVar(root)
         self.hot = tk.StringVar(root)
         self.status = tk.StringVar(root)
+        self.editing: Reading | None = None
+        self.rows: dict[str, Reading] = {}
 
         root.title("Счётчики воды")
         root.geometry("860x570")
@@ -93,9 +95,18 @@ class WaterMeterApp:
             form, text="Добавить", style="Primary.TButton", command=self.save_reading
         )
         self.save_button.grid(row=1, column=3, sticky="ew", pady=(5, 0))
+        self.cancel_button = ttk.Button(form, text="Отмена", command=self._reset_form)
+        self.cancel_button.grid(row=1, column=4, sticky="ew", padx=(8, 0), pady=(5, 0))
+        self.cancel_button.grid_remove()
 
     def _build_history(self, parent: ttk.Frame) -> None:
-        ttk.Label(parent, text="Журнал показаний", style="Section.TLabel").pack(anchor="w")
+        toolbar = ttk.Frame(parent)
+        toolbar.pack(fill="x")
+        ttk.Label(toolbar, text="Журнал показаний", style="Section.TLabel").pack(side="left")
+        self.delete_button = ttk.Button(toolbar, text="Удалить", command=self.delete_reading)
+        self.delete_button.pack(side="right")
+        self.edit_button = ttk.Button(toolbar, text="Изменить", command=self.edit_reading)
+        self.edit_button.pack(side="right", padx=(0, 8))
 
         table = ttk.Frame(parent)
         table.pack(fill="both", expand=True, pady=(8, 0))
@@ -112,6 +123,7 @@ class WaterMeterApp:
             table, columns=[key for key, _ in columns], show="headings", selectmode="browse"
         )
         self.history.grid(row=0, column=0, sticky="nsew")
+        self.history.bind("<<TreeviewSelect>>", lambda _event: self._update_actions())
         for key, label in columns:
             self.history.heading(key, text=label)
             self.history.column(key, width=126, minwidth=110, anchor="center")
@@ -125,6 +137,7 @@ class WaterMeterApp:
         ttk.Label(parent, textvariable=self.history_note, style="Muted.TLabel").pack(
             anchor="w", pady=(7, 0)
         )
+        self._update_actions()
 
     def _refresh_history(self) -> None:
         try:
@@ -133,6 +146,7 @@ class WaterMeterApp:
             messagebox.showerror("Ошибка базы данных", "Не удалось загрузить журнал.", parent=self.root)
             return
 
+        self.rows = {str(reading.id): reading for reading in rows}
         self.history.delete(*self.history.get_children())
         for index, reading in enumerate(rows):
             previous = rows[index + 1] if index + 1 < len(rows) else None
@@ -149,6 +163,62 @@ class WaterMeterApp:
         self.history_note.set(
             "Расход считается от предыдущей записи по дате." if rows else "Журнал пока пуст."
         )
+        self._update_actions()
+
+    def _selected_reading(self) -> Reading | None:
+        selection = self.history.selection()
+        return self.rows.get(selection[0]) if selection else None
+
+    def _update_actions(self) -> None:
+        state = "normal" if self.editing is None and self._selected_reading() else "disabled"
+        self.edit_button.configure(state=state)
+        self.delete_button.configure(state=state)
+
+    def edit_reading(self) -> None:
+        reading = self._selected_reading()
+        if reading is None:
+            return
+
+        self.editing = reading
+        self.day.set(reading.day.strftime(DATE_FORMAT))
+        self.cold.set(format_volume(reading.cold))
+        self.hot.set(format_volume(reading.hot))
+        self.save_button.configure(text="Сохранить")
+        self.cancel_button.grid()
+        self.status.set(f"Редактирование показаний за {reading.day:{DATE_FORMAT}}.")
+        self._update_actions()
+        self.cold_entry.focus_set()
+
+    def _reset_form(self) -> None:
+        self.editing = None
+        self.day.set(date.today().strftime(DATE_FORMAT))
+        self.cold.set("")
+        self.hot.set("")
+        self.status.set("")
+        self.save_button.configure(text="Добавить")
+        self.cancel_button.grid_remove()
+        self._update_actions()
+        self.cold_entry.focus_set()
+
+    def delete_reading(self) -> None:
+        reading = self._selected_reading()
+        if reading is None or not messagebox.askyesno(
+            "Удаление показаний", f"Удалить показания за {reading.day:{DATE_FORMAT}}?", parent=self.root
+        ):
+            return
+
+        try:
+            self.store.delete(reading)
+        except ReadingChangedError as error:
+            messagebox.showerror("Не удалось удалить показания", str(error), parent=self.root)
+            self._refresh_history()
+            return
+        except sqlite3.Error:
+            messagebox.showerror("Ошибка базы данных", "Не удалось удалить показания.", parent=self.root)
+            return
+
+        self._refresh_history()
+        self.status.set(f"Показания за {reading.day:{DATE_FORMAT}} удалены.")
 
     def save_reading(self) -> None:
         try:
@@ -160,7 +230,15 @@ class WaterMeterApp:
         try:
             cold = parse_volume(self.cold.get())
             hot = parse_volume(self.hot.get())
-            self.store.add(day, cold, hot)
+            if self.editing is None:
+                self.store.add(day, cold, hot)
+            else:
+                self.store.update(self.editing, day, cold, hot)
+        except ReadingChangedError as error:
+            messagebox.showerror("Не удалось сохранить показания", str(error), parent=self.root)
+            self._reset_form()
+            self._refresh_history()
+            return
         except ValueError as error:
             messagebox.showerror("Проверьте показания", str(error), parent=self.root)
             return
@@ -168,12 +246,9 @@ class WaterMeterApp:
             messagebox.showerror("Ошибка базы данных", "Не удалось сохранить показания.", parent=self.root)
             return
 
-        self.day.set(date.today().strftime(DATE_FORMAT))
-        self.cold.set("")
-        self.hot.set("")
+        self._reset_form()
         self.status.set(f"Показания за {day:{DATE_FORMAT}} сохранены.")
         self._refresh_history()
-        self.cold_entry.focus_set()
 
 
 def main() -> None:
