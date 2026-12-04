@@ -3,7 +3,7 @@ import tkinter as tk
 from datetime import date, datetime
 from tkinter import messagebox, ttk
 
-from storage import ReadingStore, database_path, parse_volume
+from storage import ReadingStore, database_path, format_volume, parse_volume
 
 
 DATE_FORMAT = "%d.%m.%Y"
@@ -40,6 +40,8 @@ class WaterMeterApp:
         ttk.Label(content, textvariable=self.status, style="Muted.TLabel").pack(
             anchor="w", pady=(8, 14)
         )
+        self._build_history(content)
+        self._refresh_history()
         self.cold_entry.focus_set()
 
     def _set_styles(self) -> None:
@@ -49,6 +51,7 @@ class WaterMeterApp:
         style.configure("TFrame", background=BACKGROUND)
         style.configure("TLabel", background=BACKGROUND)
         style.configure("Title.TLabel", font=("Segoe UI", 25, "bold"))
+        style.configure("Section.TLabel", font=("Segoe UI", 13, "bold"))
         style.configure("Muted.TLabel", foreground=MUTED)
         style.configure("Card.TFrame", background=SURFACE)
         style.configure("Card.TLabel", background=SURFACE, foreground=MUTED)
@@ -62,6 +65,11 @@ class WaterMeterApp:
             "Primary.TButton", background=[("pressed", "#104282"), ("active", "#124b95")],
             foreground=[("disabled", "#cddcf0")],
         )
+        style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, rowheight=32)
+        style.configure(
+            "Treeview.Heading", background="#dce8f5", font=("Segoe UI", 10, "bold"), padding=6
+        )
+        style.map("Treeview", background=[("selected", BLUE)], foreground=[("selected", SURFACE)])
 
     def _build_form(self, parent: ttk.Frame) -> None:
         form = ttk.Frame(parent, style="Card.TFrame", padding=16)
@@ -86,6 +94,62 @@ class WaterMeterApp:
         )
         self.save_button.grid(row=1, column=3, sticky="ew", pady=(5, 0))
 
+    def _build_history(self, parent: ttk.Frame) -> None:
+        ttk.Label(parent, text="Журнал показаний", style="Section.TLabel").pack(anchor="w")
+
+        table = ttk.Frame(parent)
+        table.pack(fill="both", expand=True, pady=(8, 0))
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        columns = (
+            ("day", "Дата"),
+            ("cold", "Холодная, м³"),
+            ("hot", "Горячая, м³"),
+            ("cold_used", "Расход хол., м³"),
+            ("hot_used", "Расход гор., м³"),
+        )
+        self.history = ttk.Treeview(
+            table, columns=[key for key, _ in columns], show="headings", selectmode="browse"
+        )
+        self.history.grid(row=0, column=0, sticky="nsew")
+        for key, label in columns:
+            self.history.heading(key, text=label)
+            self.history.column(key, width=126, minwidth=110, anchor="center")
+        self.history.tag_configure("stripe", background="#f2f6fc")
+
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.history.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.history.configure(yscrollcommand=scroll.set)
+
+        self.history_note = tk.StringVar(self.root)
+        ttk.Label(parent, textvariable=self.history_note, style="Muted.TLabel").pack(
+            anchor="w", pady=(7, 0)
+        )
+
+    def _refresh_history(self) -> None:
+        try:
+            rows = self.store.all()
+        except sqlite3.Error:
+            messagebox.showerror("Ошибка базы данных", "Не удалось загрузить журнал.", parent=self.root)
+            return
+
+        self.history.delete(*self.history.get_children())
+        for index, reading in enumerate(rows):
+            previous = rows[index + 1] if index + 1 < len(rows) else None
+            values = (
+                reading.day.strftime(DATE_FORMAT),
+                format_volume(reading.cold),
+                format_volume(reading.hot),
+                format_volume(reading.cold - previous.cold) if previous else "—",
+                format_volume(reading.hot - previous.hot) if previous else "—",
+            )
+            tag = ("stripe",) if index % 2 else ()
+            self.history.insert("", "end", iid=str(reading.id), values=values, tags=tag)
+
+        self.history_note.set(
+            "Расход считается от предыдущей записи по дате." if rows else "Журнал пока пуст."
+        )
+
     def save_reading(self) -> None:
         try:
             day = datetime.strptime(self.day.get().strip(), DATE_FORMAT).date()
@@ -108,6 +172,7 @@ class WaterMeterApp:
         self.cold.set("")
         self.hot.set("")
         self.status.set(f"Показания за {day:{DATE_FORMAT}} сохранены.")
+        self._refresh_history()
         self.cold_entry.focus_set()
 
 
