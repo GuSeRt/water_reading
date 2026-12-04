@@ -1,25 +1,126 @@
+import sqlite3
 import tkinter as tk
-from tkinter import ttk
+from datetime import date, datetime
+from tkinter import messagebox, ttk
+
+from storage import ReadingStore, database_path, parse_volume
 
 
-def create_window() -> tuple[tk.Tk, ttk.Frame]:
-    root = tk.Tk()
-    root.title("Счётчики воды")
-    root.geometry("860x570")
-    root.minsize(760, 510)
+DATE_FORMAT = "%d.%m.%Y"
+BACKGROUND = "#f1f5f9"
+SURFACE = "#ffffff"
+INK = "#14253c"
+MUTED = "#4a5e75"
+BLUE = "#1558b0"
 
-    content = ttk.Frame(root, padding=24)
-    content.pack(fill="both", expand=True)
 
-    ttk.Label(content, text="Счётчики воды", font=("Segoe UI", 24, "bold")).pack(anchor="w")
-    ttk.Label(content, text="Учёт показаний холодной и горячей воды").pack(
-        anchor="w", pady=(2, 18)
-    )
-    return root, content
+class WaterMeterApp:
+    def __init__(self, root: tk.Tk, store: ReadingStore) -> None:
+        self.root = root
+        self.store = store
+        self.day = tk.StringVar(root, date.today().strftime(DATE_FORMAT))
+        self.cold = tk.StringVar(root)
+        self.hot = tk.StringVar(root)
+        self.status = tk.StringVar(root)
+
+        root.title("Счётчики воды")
+        root.geometry("860x570")
+        root.minsize(760, 510)
+        root.configure(bg=BACKGROUND)
+        self._set_styles()
+
+        content = ttk.Frame(root, padding=24)
+        content.pack(fill="both", expand=True)
+        ttk.Label(content, text="Счётчики воды", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(
+            content, text="Показания холодной и горячей воды", style="Muted.TLabel"
+        ).pack(anchor="w", pady=(2, 18))
+
+        self._build_form(content)
+        ttk.Label(content, textvariable=self.status, style="Muted.TLabel").pack(
+            anchor="w", pady=(8, 14)
+        )
+        self.cold_entry.focus_set()
+
+    def _set_styles(self) -> None:
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure(".", font=("Segoe UI", 10), foreground=INK)
+        style.configure("TFrame", background=BACKGROUND)
+        style.configure("TLabel", background=BACKGROUND)
+        style.configure("Title.TLabel", font=("Segoe UI", 25, "bold"))
+        style.configure("Muted.TLabel", foreground=MUTED)
+        style.configure("Card.TFrame", background=SURFACE)
+        style.configure("Card.TLabel", background=SURFACE, foreground=MUTED)
+        style.configure("TEntry", padding=(8, 5), fieldbackground=SURFACE, bordercolor="#8599b0")
+        style.configure("TButton", padding=(12, 6))
+        style.configure(
+            "Primary.TButton", background=BLUE, foreground=SURFACE, bordercolor=BLUE,
+            lightcolor=BLUE, darkcolor=BLUE, focuscolor=SURFACE,
+        )
+        style.map(
+            "Primary.TButton", background=[("pressed", "#104282"), ("active", "#124b95")],
+            foreground=[("disabled", "#cddcf0")],
+        )
+
+    def _build_form(self, parent: ttk.Frame) -> None:
+        form = ttk.Frame(parent, style="Card.TFrame", padding=16)
+        form.pack(fill="x")
+
+        fields = (
+            ("Дата (ДД.ММ.ГГГГ)", self.day),
+            ("Холодная вода (м³)", self.cold),
+            ("Горячая вода (м³)", self.hot),
+        )
+        for column, (label, variable) in enumerate(fields):
+            form.columnconfigure(column, weight=1)
+            ttk.Label(form, text=label, style="Card.TLabel").grid(row=0, column=column, sticky="w")
+            field = ttk.Entry(form, textvariable=variable, width=16)
+            field.grid(row=1, column=column, sticky="ew", padx=(0, 12), pady=(5, 0))
+            field.bind("<Return>", lambda _event: self.save_reading())
+            if variable is self.cold:
+                self.cold_entry = field
+
+        self.save_button = ttk.Button(
+            form, text="Добавить", style="Primary.TButton", command=self.save_reading
+        )
+        self.save_button.grid(row=1, column=3, sticky="ew", pady=(5, 0))
+
+    def save_reading(self) -> None:
+        try:
+            day = datetime.strptime(self.day.get().strip(), DATE_FORMAT).date()
+        except ValueError:
+            messagebox.showerror("Проверьте дату", "Введите дату в формате ДД.ММ.ГГГГ.", parent=self.root)
+            return
+
+        try:
+            cold = parse_volume(self.cold.get())
+            hot = parse_volume(self.hot.get())
+            self.store.add(day, cold, hot)
+        except ValueError as error:
+            messagebox.showerror("Проверьте показания", str(error), parent=self.root)
+            return
+        except sqlite3.Error:
+            messagebox.showerror("Ошибка базы данных", "Не удалось сохранить показания.", parent=self.root)
+            return
+
+        self.day.set(date.today().strftime(DATE_FORMAT))
+        self.cold.set("")
+        self.hot.set("")
+        self.status.set(f"Показания за {day:{DATE_FORMAT}} сохранены.")
+        self.cold_entry.focus_set()
 
 
 def main() -> None:
-    root, _ = create_window()
+    root = tk.Tk()
+    path = database_path()
+    try:
+        WaterMeterApp(root, ReadingStore(path))
+    except (OSError, sqlite3.Error):
+        root.withdraw()
+        messagebox.showerror("Ошибка базы данных", f"Не удалось открыть файл:\n{path}", parent=root)
+        root.destroy()
+        return
     root.mainloop()
 
 
